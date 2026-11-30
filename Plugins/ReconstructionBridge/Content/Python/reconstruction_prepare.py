@@ -26,8 +26,12 @@ import unreal
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 PREPARE_SCRIPT = Path(__file__).resolve().parent / "prepare_dataset_external.py"
 MARKER_NAME = "prepared.json"
-MIN_MARKER_VERSION = 4  # v2 added mesh.ply, v3 switched to DA3-BASE, v4 PGSR initial mesh
+MIN_MARKER_VERSION = 3  # v2 added mesh.ply, v3 switched to DA3-BASE
 LOG_NAME = "prepare.log"
+SETTINGS_NAME = "prepare_settings.json"
+INIT_METHODS = ("pgsr", "hull")  # ExMesh initial mesh: PGSR (default) or visual hull
+TOGGLE_NAME = "RB_InitMethodRow"
+DATASET_PATH_WIDGET = "ETB_DatasetPath"  # the check box goes right under it
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
@@ -98,6 +102,28 @@ def datasets_root():
         return PLUGIN_ROOT.parents[1] / "Saved" / "ReconstructionBridge" / "datasets"
 
 
+def _settings_path():
+    return datasets_root().parent / SETTINGS_NAME
+
+
+def init_method():
+    """Initial mesh method for new preprocessing runs ("pgsr" or "hull")."""
+    try:
+        method = json.loads(_settings_path().read_text(encoding="utf-8")).get("init")
+    except (OSError, ValueError):
+        method = None
+    return method if method in INIT_METHODS else INIT_METHODS[0]
+
+
+def set_init_method(method):
+    if method not in INIT_METHODS:
+        raise ValueError(f"unknown initial mesh method: {method}")
+    path = _settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"init": method}, indent=2), encoding="utf-8")
+    unreal.log(f"ReconstructionBridge: initial mesh method = {method}")
+
+
 # -----------------------------------------------------------------------------
 # input classification
 # -----------------------------------------------------------------------------
@@ -143,7 +169,16 @@ def _source_mtime(source):
 
 
 def cached_dataset(source):
-    """Return the prepared dataset folder for source if it is complete and up to date."""
+    """Return the prepared dataset folder for source if it is complete, up to date
+    and made with the selected initial mesh method."""
+    found = _prepared_dataset(source)
+    if found is None or found[1].get("init", "hull") != init_method():  # v3 markers: hull
+        return None
+    return found[0]
+
+
+def _prepared_dataset(source):
+    """(folder, marker) of a complete, up-to-date prepared dataset for source, else None."""
     out = dataset_dir_for(source)
     marker = out / MARKER_NAME
     if not marker.is_file() or not is_prepared_dataset(out):
@@ -158,7 +193,7 @@ def cached_dataset(source):
         return None
     if info.get("source_mtime_tree") is not None and abs(info["source_mtime_tree"] - _source_mtime(source)) > 1:
         return None
-    return out
+    return out, info
 
 
 def check_requirements():
@@ -206,7 +241,9 @@ def resolve_or_prepare(dataset_path, on_ready, num_frames=None):
         unreal.log(f"ReconstructionBridge: using prepared dataset {cached}")
         return True, str(cached)
 
-    start_prepare(text, num_frames=num_frames, on_ready=on_ready)
+    # Prepared with the other initial mesh method: only redo that step.
+    steps = ["--steps", "init"] if _prepared_dataset(text) is not None else None
+    start_prepare(text, num_frames=num_frames, on_ready=on_ready, extra_args=steps)
     return False, None
 
 
@@ -236,13 +273,105 @@ def describe_input(dataset_path):
     lines = [
         f"Input is a {'video' if kind == 'video' else 'photo folder'}, not a prepared dataset.",
         "It will be preprocessed automatically when you start a run:",
-        "  frames -> COLMAP -> masks (rembg) -> PGSR initial mesh -> Depth Anything 3",
+        "  frames -> COLMAP -> masks (rembg) -> "
+        f"{'PGSR' if init_method() == 'pgsr' else 'visual hull'} initial mesh -> Depth Anything 3",
         f"Output: {dataset_dir_for(text)}",
     ]
     problems = check_requirements()
     if problems:
         lines += ["", "Cannot preprocess yet:"] + problems
     return "\n".join(lines)
+
+
+# -----------------------------------------------------------------------------
+# window check box (added at runtime so the binary widget asset stays untouched)
+# -----------------------------------------------------------------------------
+
+def _on_init_toggled(checked):
+    set_init_method("pgsr" if checked else "hull")
+
+
+def _find_widget(widget, name):
+    if widget.get_name() == name:
+        return widget
+    if isinstance(widget, unreal.PanelWidget):
+        for child in widget.get_all_children():
+            found = _find_widget(child, name)
+            if found is not None:
+                return found
+    return None
+
+
+def _set_slot(slot, name, value):
+    # VerticalBoxSlot has setters (they also update the live Slate slot), StackBoxSlot only properties
+    setter = getattr(slot, "set_" + name, None)
+    if setter is not None:
+        setter(value)
+    else:
+        slot.set_editor_property(name, value)
+
+
+def _insert_after(panel, anchor, widget):
+    """Panels have no insert in Python: detach the children after anchor, append
+    widget, then re-attach them with the same slot settings."""
+    index = panel.get_child_index(anchor)
+    moved = []
+    for child in panel.get_all_children()[index + 1:]:
+        settings = {}
+        for name in ("padding", "size", "horizontal_alignment", "vertical_alignment"):
+            try:
+                settings[name] = child.slot.get_editor_property(name)
+            except Exception:
+                pass
+        moved.append((child, settings))
+        panel.remove_child(child)
+    slot = panel.add_child(widget)
+    for child, settings in moved:
+        child_slot = panel.add_child(child)
+        for name, value in settings.items():
+            _set_slot(child_slot, name, value)
+    return slot
+
+
+def add_init_method_toggle(anchor_path):
+    """Add an "Initial mesh: PGSR" check box to the open window, under the
+    dataset path box (or, if the window has none, after the widget at anchor_path)."""
+    anchor = unreal.find_object(None, str(anchor_path))
+    if anchor is None:
+        return
+    root = anchor
+    while root.get_parent() is not None:
+        root = root.get_parent()
+    if _find_widget(root, TOGGLE_NAME) is not None:
+        return
+    target = _find_widget(root, DATASET_PATH_WIDGET) or anchor
+    panel = target.get_parent()
+    if panel is None:
+        unreal.log_warning("ReconstructionBridge: no panel found for the initial mesh check box")
+        return
+
+    tree = anchor.get_outer()
+    row = unreal.new_object(unreal.HorizontalBox, tree, TOGGLE_NAME)
+    box = unreal.new_object(unreal.CheckBox, tree)
+    box.set_is_checked(init_method() == "pgsr")
+    box.on_check_state_changed.add_callable(_on_init_toggled)
+    label = unreal.new_object(unreal.TextBlock, tree)
+    label.set_text("Initial mesh: PGSR  (off = visual hull: faster, rougher)")
+    font = label.get_editor_property("font")
+    font.size = 14
+    label.set_font(font)
+    tip = ("Initial mesh for ExMesh when preprocessing a video / photo folder.\n"
+           "PGSR: about 2-3 min more, keeps concave and thin parts.\n"
+           "Visual hull: seconds, silhouette only.")
+    box.set_tool_tip_text(tip)
+    label.set_tool_tip_text(tip)
+    row.add_child(box)
+    label_slot = row.add_child(label)
+    label_slot.set_padding(unreal.Margin(6, 0, 0, 0))
+    label_slot.set_vertical_alignment(unreal.VerticalAlignment.V_ALIGN_CENTER)
+    slot = _insert_after(panel, target, row)
+    _set_slot(slot, "horizontal_alignment", unreal.HorizontalAlignment.H_ALIGN_CENTER)
+    _set_slot(slot, "padding", unreal.Margin(0, 0, 0, 20))
 
 
 # -----------------------------------------------------------------------------
@@ -278,6 +407,7 @@ def start_prepare(source, num_frames=None, on_ready=None, extra_args=None):
         "--out", str(out),
         "--colmap", str(colmap_executable()),
         "--exmesh-python", str(exmesh_python()),
+        "--init", init_method(),
     ]
     if num_frames:
         command += ["--num", str(int(num_frames))]

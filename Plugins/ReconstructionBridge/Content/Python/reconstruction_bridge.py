@@ -1219,6 +1219,12 @@ def register_status_widgets(
 
     )
 
+    try:
+        import reconstruction_prepare
+        reconstruction_prepare.add_init_method_toggle(status_text_path)
+    except Exception as error:
+        unreal.log_warning(f"Could not add the initial mesh check box: {error}")
+
 
 
 
