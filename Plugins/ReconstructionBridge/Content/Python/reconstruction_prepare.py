@@ -1,4 +1,4 @@
-"""Automatic dataset preparation (COLMAP + masks + Depth Anything 3).
+"""Automatic dataset preparation (COLMAP + masks + PGSR initial mesh + Depth Anything 3).
 
 If the dataset path given to the ReconstructionBridge window is a video file
 or a folder of photos (instead of a prepared ExMesh dataset), the bridge calls
@@ -26,7 +26,7 @@ import unreal
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 PREPARE_SCRIPT = Path(__file__).resolve().parent / "prepare_dataset_external.py"
 MARKER_NAME = "prepared.json"
-MIN_MARKER_VERSION = 3  # v2 added mesh.ply, v3 switched to DA3-BASE
+MIN_MARKER_VERSION = 4  # v2 added mesh.ply, v3 switched to DA3-BASE, v4 PGSR initial mesh
 LOG_NAME = "prepare.log"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
@@ -69,6 +69,11 @@ def _find_conda_env_python(env_name):
 
 def prep_python():
     return _env_path("RB_PREP_PYTHON") or _find_conda_env_python("rb_prep")
+
+
+def exmesh_python():
+    """The "exmesh" env also runs PGSR for the initial mesh."""
+    return _env_path("EXMESH_PYTHON") or _find_conda_env_python("exmesh")
 
 
 def colmap_executable():
@@ -231,7 +236,7 @@ def describe_input(dataset_path):
     lines = [
         f"Input is a {'video' if kind == 'video' else 'photo folder'}, not a prepared dataset.",
         "It will be preprocessed automatically when you start a run:",
-        "  frames -> COLMAP -> masks (rembg) -> visual hull -> Depth Anything 3",
+        "  frames -> COLMAP -> masks (rembg) -> PGSR initial mesh -> Depth Anything 3",
         f"Output: {dataset_dir_for(text)}",
     ]
     problems = check_requirements()
@@ -272,6 +277,7 @@ def start_prepare(source, num_frames=None, on_ready=None, extra_args=None):
         "--input", str(source),
         "--out", str(out),
         "--colmap", str(colmap_executable()),
+        "--exmesh-python", str(exmesh_python()),
     ]
     if num_frames:
         command += ["--num", str(int(num_frames))]

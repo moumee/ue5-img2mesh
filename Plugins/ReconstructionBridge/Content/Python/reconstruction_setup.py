@@ -58,9 +58,7 @@ def missing_components():
     """Human readable list of what is not installed yet (empty = ready)."""
     import reconstruction_prepare
 
-    exmesh_python = reconstruction_prepare._env_path("EXMESH_PYTHON") or (
-        reconstruction_prepare._find_conda_env_python("exmesh")
-    )
+    exmesh_python = reconstruction_prepare.exmesh_python()
     missing = []
     if not (EXMESH_ROOT / "train.py").is_file():
         missing.append("ExMesh source (git submodule)")

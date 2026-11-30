@@ -9,7 +9,7 @@ Runs OUTSIDE Unreal, in the "rb_prep" conda env (see Setup/setup_exmesh_env.bat)
       mask/                  object masks (white = object)
       sparse/0/              undistorted PINHOLE COLMAP model
       mono_priors/da3/       Depth Anything 3 depth per image (*.npz)
-      mesh.ply               visual hull used by ExMesh as the initial mesh
+      mesh.ply               ExMesh initial mesh (PGSR, or the visual hull as fallback)
       prepared.json          marker written when every step succeeded
 
 Steps (all run by default, each can be selected with --steps):
@@ -18,9 +18,11 @@ Steps (all run by default, each can be selected with --steps):
   mask    rembg object masks -> mask/, alpha channel of images/
           (mask logic from video2multiview/multiview_dataset_generator.py,
            but kept full-frame: cropping per image would break the cameras)
-  hull    visual hull from masks + cameras -> mesh.ply (ExMesh initial mesh;
-          without it ExMesh starts from a unit sphere at the origin, which only
-          works for normalized datasets such as DTU)
+  init    ExMesh initial mesh -> mesh.ply. Without it ExMesh starts from a unit
+          sphere at the origin, which only works for normalized datasets such as DTU.
+          --init pgsr (default): PGSR 5000 iterations + masked TSDF fusion, the
+            initialization the ExMesh authors recommend. Runs in the "exmesh" env.
+          --init hull: visual hull from masks + cameras. Also used when PGSR fails.
   da3     Depth Anything 3 (pose-conditioned) -> mono_priors/da3/
 
 Progress lines start with "[RB] " so the Unreal side can show them.
@@ -34,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -41,9 +44,11 @@ from PIL import Image, ImageOps
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
-ALL_STEPS = ("frames", "colmap", "mask", "hull", "da3")
+ALL_STEPS = ("frames", "colmap", "mask", "init", "da3")
 MARKER_NAME = "prepared.json"
-MARKER_VERSION = 3  # v3: DA3-BASE + CUDA masks
+MARKER_VERSION = 4  # v3: DA3-BASE + CUDA masks, v4: PGSR initial mesh
+PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PGSR_DIR = PLUGIN_ROOT / "ThirdParty" / "ExMesh" / "PGSR"
 
 
 def log(message):
@@ -73,7 +78,17 @@ def parse_args():
     # mask
     parser.add_argument("--mask-model", default="birefnet-general-lite", help="rembg model name")
     parser.add_argument("--erode", type=int, default=2, help="mask erosion in pixels")
-    # hull
+    # init
+    parser.add_argument("--init", default="pgsr", choices=("pgsr", "hull"),
+                        help="initial mesh method (pgsr falls back to hull when it fails)")
+    parser.add_argument("--exmesh-python", default=os.environ.get("EXMESH_PYTHON", ""),
+                        help="python.exe of the exmesh env (default: <conda>/envs/exmesh next to this env)")
+    parser.add_argument("--pgsr-iters", type=int, default=5000, help="PGSR training iterations")
+    parser.add_argument("--pgsr-res", type=int, default=2, help="PGSR image downscale factor")
+    parser.add_argument("--pgsr-voxel", type=float, default=0.008,
+                        help="TSDF voxel size, relative to the padded object half size")
+    parser.add_argument("--pgsr-faces", type=int, default=100000, help="max faces of the PGSR mesh")
+    parser.add_argument("--keep-pgsr", action="store_true", help="keep the PGSR work folder")
     parser.add_argument("--hull-res", type=int, default=160, help="voxel grid resolution")
     parser.add_argument("--hull-faces", type=int, default=30000, help="target face count")
     # DA3
@@ -443,14 +458,10 @@ def _object_bounds(views, masks, points3d):
     return center, half
 
 
-def step_hull(args, src, out):
+def _hull_mesh(args, views, masks, center, half):
     import open3d as o3d
     from scipy import ndimage
     from skimage import measure
-
-    views, points3d = _load_cameras(out)
-    masks = _load_masks(out, views)
-    center, half = _object_bounds(views, masks, points3d)
 
     res = int(args.hull_res)
     axis = np.linspace(-half, half, res)
@@ -489,10 +500,140 @@ def step_hull(args, src, out):
         o3d.utility.Vector3dVector(verts.astype(np.float64)),
         o3d.utility.Vector3iVector(faces.astype(np.int32)),
     )
+    mesh.vertex_colors = o3d.utility.Vector3dVector(np.full((len(mesh.vertices), 3), 0.5))
+    return mesh
+
+
+# -----------------------------------------------------------------------------
+# PGSR -> mesh.ply
+# -----------------------------------------------------------------------------
+
+def _exmesh_python(args):
+    if args.exmesh_python.strip().strip('"'):
+        return Path(args.exmesh_python.strip().strip('"'))
+    # rb_prep and exmesh are sibling envs: <conda>/envs/<name>/python.exe
+    return Path(sys.executable).resolve().parent.parent / "exmesh" / "python.exe"
+
+
+def _run_logged(command, cwd, tag):
+    """Run a child process, keep its output in the log, report tqdm progress as [RB] lines."""
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    process = subprocess.Popen(
+        [str(c) for c in command], cwd=str(cwd), env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    tail = deque(maxlen=30)
+    last_report = 0.0
+    last_percent = None
+    pending = b""
+    while True:
+        chunk = process.stdout.read1(65536)
+        if not chunk:
+            break
+        parts = re.split(rb"[\r\n]", pending + chunk)
+        pending = parts.pop()
+        for part in parts:
+            line = part.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            progress = re.search(r"(\d+)%\|", line)
+            if progress is None:
+                print(line, flush=True)
+                tail.append(line)
+            elif progress.group(1) != last_percent and (
+                    time.time() - last_report > 15 or progress.group(1) == "100"):
+                last_report = time.time()
+                last_percent = progress.group(1)
+                log(f"{tag}: {last_percent}%")
+    code = process.wait()
+    if code != 0:
+        errors = [t for t in tail if "Error" in t or "error" in t]
+        raise RuntimeError(f"{tag} exited with code {code}: {(errors or list(tail) or ['no output'])[-1]}")
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _pgsr_mesh(args, out, views, center, half):
+    import open3d as o3d
+    from depth_anything_3.utils.read_write_model import read_model, write_model
+
+    python = _exmesh_python(args)
+    if not python.is_file():
+        raise RuntimeError(f"exmesh env not found: {python}")
+    if not (PGSR_DIR / "train.py").is_file():
+        raise RuntimeError(f"PGSR not found: {PGSR_DIR}")
+
+    # PGSR uses fixed distances (TSDF voxel and depth range, neighbour-view
+    # baseline) tuned for DTU, where the object sits in the unit sphere. Train it
+    # on a copy of the scene in that frame: centered on the object, scaled so the
+    # padded object bounds are [-1, 1]^3. The mesh is mapped back afterwards.
+    scale = 1.0 / half
+    work = out / "pgsr"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "sparse" / "0").mkdir(parents=True)
+    (work / "images").mkdir()
+    cameras, images, points3d = read_model(str(out / "sparse" / "0"))
+    images = {k: im._replace(tvec=scale * (im.qvec2rotmat() @ center + im.tvec))
+              for k, im in images.items()}
+    points3d = {k: p._replace(xyz=scale * (p.xyz - center)) for k, p in points3d.items()}
+    write_model(cameras, images, points3d, str(work / "sparse" / "0"), ext=".bin")
+    for im in images.values():  # RGBA: PGSR uses the alpha as mask in the TSDF fusion
+        _link_or_copy(out / "images" / im.name, work / "images" / im.name)
+
+    dists = np.array([np.linalg.norm(-v["R"].T @ v["t"] - center) for v in views]) * scale
+    median = float(np.median(dists))
+    model = work / "model"
+    log(f"init: PGSR {args.pgsr_iters} iterations on {len(images)} views "
+        f"(camera distance {median:.2f} object half sizes)")
+    _run_logged([
+        python, "-u", "train.py", "-s", work, "-m", model, "--quiet",
+        "-r", args.pgsr_res, "--ncc_scale", "0.5", "--iterations", args.pgsr_iters,
+        # DTU: 1.5 at ~3.5 units from the object
+        "--multi_view_max_dis", f"{0.43 * median:.4f}",
+        "--multi_view_min_dis", f"{0.003 * median:.5f}",
+    ], PGSR_DIR, "init: PGSR train")
+    log("init: PGSR TSDF fusion")
+    _run_logged([
+        python, "-u", "render.py", "-m", model, "--quiet", "--skip_test",
+        "--num_cluster", "1", "--use_depth_filter",
+        "--voxel_size", args.pgsr_voxel,
+        "--max_depth", f"{dists.max() + 2.0:.3f}",  # far corner of the [-1, 1]^3 box
+    ], PGSR_DIR, "init: PGSR render")
+
+    mesh = o3d.io.read_triangle_mesh(str(model / "mesh" / "tsdf_fusion_post.ply"))
+    if len(mesh.triangles) < 1000:
+        raise RuntimeError(f"PGSR mesh has only {len(mesh.triangles)} faces")
+    vertices = np.asarray(mesh.vertices) / scale + center
+    mesh.vertices = o3d.utility.Vector3dVector(vertices)
+    if not args.keep_pgsr:
+        shutil.rmtree(work, ignore_errors=True)
+    return mesh
+
+
+def _save_init_mesh(mesh, out, max_faces, tag):
+    import open3d as o3d
+
     mesh.remove_duplicated_vertices()
     mesh.remove_degenerate_triangles()
-    if len(mesh.triangles) > args.hull_faces:
-        mesh = mesh.simplify_quadric_decimation(args.hull_faces)
+    mesh.remove_unreferenced_vertices()
+    if len(mesh.triangles) > max_faces:
+        mesh = mesh.simplify_quadric_decimation(max_faces)
+    # Decimation can split off small pieces; drop those under 1% of the faces.
+    clusters, counts, _ = mesh.cluster_connected_triangles()
+    counts = np.asarray(counts)
+    mesh.remove_triangles_by_mask(counts[np.asarray(clusters)] < 0.01 * counts.sum())
+    mesh.remove_unreferenced_vertices()
     mesh.compute_vertex_normals()
     # Normals must point outward: flip the winding if most of them point inward.
     vertices = np.asarray(mesh.vertices)
@@ -501,11 +642,27 @@ def step_hull(args, src, out):
     if outward < 0.5:
         mesh.triangles = o3d.utility.Vector3iVector(np.asarray(mesh.triangles)[:, ::-1].copy())
         mesh.compute_vertex_normals()
-    mesh.vertex_colors = o3d.utility.Vector3dVector(np.full((len(mesh.vertices), 3), 0.5))
     o3d.io.write_triangle_mesh(str(out / "mesh.ply"), mesh)
     extent = np.ptp(np.asarray(mesh.vertices), axis=0)
-    log(f"hull: mesh.ply {len(mesh.vertices)} vertices, {len(mesh.triangles)} faces, "
+    log(f"{tag}: mesh.ply {len(mesh.vertices)} vertices, {len(mesh.triangles)} faces, "
         f"size {extent[0]:.3f} x {extent[1]:.3f} x {extent[2]:.3f}")
+
+
+def step_init(args, src, out):
+    views, points3d = _load_cameras(out)
+    masks = _load_masks(out, views)
+    center, half = _object_bounds(views, masks, points3d)
+    if args.init == "pgsr":
+        try:
+            mesh = _pgsr_mesh(args, out, views, center, half)
+            _save_init_mesh(mesh, out, args.pgsr_faces, "init (PGSR)")
+            args.init_used = "pgsr"
+            return
+        except Exception as exc:
+            log(f"init: WARNING PGSR failed, using the visual hull instead: {exc}")
+    mesh = _hull_mesh(args, views, masks, center, half)
+    _save_init_mesh(mesh, out, args.hull_faces, "init (hull)")
+    args.init_used = "hull"
 
 
 # -----------------------------------------------------------------------------
@@ -574,7 +731,7 @@ def step_da3(args, src, out):
 # -----------------------------------------------------------------------------
 
 STEP_FUNCS = {"frames": step_frames, "colmap": step_colmap, "mask": step_mask,
-              "hull": step_hull, "da3": step_da3}
+              "init": step_init, "da3": step_da3}
 
 
 def _dataset_complete(out):
@@ -616,6 +773,7 @@ def main():
             "num": args.num,
             "max_size": args.max_size,
             "mask_model": args.mask_model,
+            "init": getattr(args, "init_used", None),
             "da3_model": args.da3_model,
             "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         }, indent=2), encoding="utf-8")
