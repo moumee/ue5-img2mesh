@@ -1,0 +1,19 @@
+{
+  "data/data_io.py": "2057cc2127fda65fdf0d4eec639c0580e7b41ca544b479f2318338f116896f28",
+  "data/prepare_step5.py": "56b47894b82e7b20c5e8604023c1e60f1c2f9ec57431902f07f439f9bf972727",
+  "data/__init__.py": "328ec26de8443e920db81f4d0e2decb983b2e107a3652d2810c528e6dbd2909a",
+  "rendering/brdf.py": "4356d8990892153d0d14b5b06c06553667bc74856d0998b9589363e570bc80ae",
+  "rendering/environment.py": "94e172d32317013dceedda8e8e1396af9e9a89b680ddddbf04bd76786a129e75",
+  "rendering/rasterizer.py": "1b66ef42744f148acf7c5f767692725819216f51f96f461a5b11ed47bcf19355",
+  "rendering/rendering.py": "3a493bd57a722aab6135cab307f871865084ee620ce74e8cd6ec80f8bda63f0a",
+  "rendering/__init__.py": "e71d78a79f30555d6a9847326c588ac4d57879c205bc9f4b18a6d97eb54771fb",
+  "training/optimization.py": "06e9dbe0db4cdf2e3184fe4157cd52606d70780e147e93058c2102ac45cbbeed",
+  "training/__init__.py": "5fab00262456c53bfa21c28ac08ac4559163c1c766b43e9d68c8c2be491b2d3b",
+  "evaluation/evaluation.py": "1f7e85c9de4cbe87597805f8cabdafe53f8e36cfeecc20933082fcf363f15908",
+  "evaluation/outputs.py": "ab573313a38ad881004d2c73bce72dfe49f57ac5c99abf0d9a467f79254456ae",
+  "evaluation/__init__.py": "c823ffb93e38db1af85167d64c6bb3c7a835bafd809f765193fa421cfb226484",
+  "reproduction/run.py": "9d215bb5dd05161eac245564accc675470aeba90d06bca32d834bcb5e64a83c7",
+  "reproduction/objective.py": "6df4ef5fffdc4684994e614968483dd63a33f877e5dbcf2567053e0f62917aec",
+  "reproduction/renderer.py": "796251876e016a1427a17c19c8b4a2cf5384fe50c026524955381ff71d5254b5",
+  "reproduction/transport.py": "1f4c80f03b5ff91f379b783ec2153a1dc4cbffeed90d616e0cc169ed1f6069be"
+}

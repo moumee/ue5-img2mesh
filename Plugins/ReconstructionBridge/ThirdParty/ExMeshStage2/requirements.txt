@@ -1,0 +1,8 @@
+# Install CUDA PyTorch first, and use --no-build-isolation (see README).
+torch==2.8.0
+numpy==2.4.6
+Pillow==12.3.0
+ninja
+setuptools
+wheel
+nvdiffrast @ git+https://github.com/NVlabs/nvdiffrast.git@253ac4fcea7de5f396371124af597e6cc957bfae
