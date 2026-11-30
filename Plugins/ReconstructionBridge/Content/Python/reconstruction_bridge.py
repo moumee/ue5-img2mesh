@@ -8434,6 +8434,9 @@ def _start_auto_lod_ppq():
         refine_mode=state.get("refine_mode", "full"),
         scale=100.0,
         ue_transform=ue_transform,
+        # Stage-II (Albedo/Roughness/Environment) needs the multi-view capture.
+        dataset=str(state["dataset"]),
+        stage2=state.get("stage2"),
     )
     state["ppq_work_dir"] = work_dir
     _write_auto_lod_state()
@@ -8680,9 +8683,13 @@ def start_auto_lod_pipeline(
     lod1_screen_size=0.35,
     dataset_path=None,
     height_cm=100.0,
-    refine_mode="full"
+    refine_mode="full",
+    stage2=None
 ):
     """ExMesh training -> export -> PPQ LOD (reconstruction_lod_v2).
+
+    stage2: "auto" | "on" | "off" | None (settings.json, default auto):
+    ExMesh Stage-II Albedo/Roughness/Environment on the simplified LODs.
 
     importance_lambda is ignored (Sobel WildMesh is obsolete); it is kept so
     older widget calls that still pass it keep working.
@@ -8697,7 +8704,7 @@ def start_auto_lod_pipeline(
         dataset_path,
         lambda prepared: start_auto_lod_pipeline(
             iterations, ratio, None, lod1_screen_size, prepared,
-            height_cm=height_cm, refine_mode=refine_mode
+            height_cm=height_cm, refine_mode=refine_mode, stage2=stage2
         ),
     )
     if not _proceed:
@@ -8732,6 +8739,9 @@ def start_auto_lod_pipeline(
         return
     if height_cm <= 0.0:
         unreal.log_error("Height (cm) must be greater than 0.")
+        return
+    if stage2 not in (None, "") and str(stage2).strip().lower() not in ("auto", "on", "off"):
+        unreal.log_error('Stage-II mode must be auto, on or off.')
         return
     if not 0.0 < lod1_screen_size < 1.0:
         unreal.log_error("LOD1 screen size must be between 0 and 1.")
@@ -8792,6 +8802,7 @@ def start_auto_lod_pipeline(
         "iterations": iterations,
         "ratio": ratio,
         "refine_mode": refine_mode,
+        "stage2": None if stage2 in (None, "") else str(stage2).strip().lower(),
         "lod1_screen_size": lod1_screen_size,
         "height_cm": height_cm,
         "dataset": selected_dataset,

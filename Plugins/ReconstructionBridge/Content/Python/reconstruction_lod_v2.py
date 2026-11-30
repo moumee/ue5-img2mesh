@@ -122,6 +122,46 @@ def _quick_generator(config):
     return "TRIPOSR", Path(config["triposr_python"]), Path(config["triposr_repo"])
 
 
+# ---------------------------------------------------------------------------
+# ExMesh Stage-II (frozen EXP06 T1 backend in ThirdParty/ExMeshStage2):
+# simplified LOD + original multi-view -> Albedo / Roughness / Environment.
+# settings.json keys (all optional):
+#   "stage2": "auto" (default) | "on" | "off"
+#   "stage2_root":   backend folder   (default ThirdParty/ExMeshStage2)
+#   "stage2_python": python.exe with CUDA torch + nvdiffrast + numpy + Pillow
+#                    (default: exmesh_python; RTX 50 needs a torch cu128 env)
+#   "stage2_skylight": true -> point a SkyLight in the level at the result
+# ---------------------------------------------------------------------------
+STAGE2_ADAPTER = Path(__file__).resolve().with_name("stage2_external.py")
+STAGE2_OUTPUTS = ("albedo.png", "roughness.png", "environment_linear.npy", "result.json")
+# Stage-II world (COLMAP, right-handed) -> OBJ file written for Unreal -> Unreal
+# world. The Unreal OBJ import flips Y (right- to left-handed).
+_OBJ_TO_UE = ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0))
+
+
+def _stage2_paths(config):
+    root = Path(config.get("stage2_root") or _PLUGIN_ROOT / "ThirdParty" / "ExMeshStage2")
+    python = Path(config.get("stage2_python") or config["exmesh_python"])
+    return python, root
+
+
+def stage2_installed(config):
+    python, root = _stage2_paths(config)
+    return _exists(python) and (root / "run.py").is_file() and STAGE2_ADAPTER.is_file()
+
+
+def _stage2_mode(config, requested):
+    """"on" | "auto" | "off" from the argument, else settings.json."""
+    if requested is None or str(requested).strip() == "":
+        requested = config.get("stage2", "auto")
+    if isinstance(requested, bool):
+        return "on" if requested else "off"
+    mode = str(requested).strip().lower()
+    if mode not in ("on", "auto", "off"):
+        raise ValueError('stage2 must be "on", "auto" or "off"')
+    return mode
+
+
 def _exists(path):
     path = Path(path)
     return path.is_file() and path.stat().st_size > 0
@@ -159,7 +199,8 @@ def _save_state():
 
 def get_lod_v2_status(show_dialog=False):
     state = ({k: v for k, v in _job.items()
-              if k in ("stage", "mode", "output_dir", "asset_path", "error")}
+              if k in ("stage", "mode", "output_dir", "asset_path", "error",
+                       "environment_asset", "stage2_skipped")}
              if _job else json.loads(_STATE_FILE.read_text(encoding="utf-8"))
              if _STATE_FILE.is_file() else {"stage": "NOT_STARTED"})
     if show_dialog:
@@ -226,15 +267,22 @@ def _run_step(step):
     script = root / step["script"]
     if step["stage"] in ("TRIPOSR", "PIXAL3D"):
         python = Path(config.get("generator_python") or config["triposr_python"])
+    elif step["stage"].startswith("STAGE2"):
+        python = _stage2_paths(config)[0]
     else:
         python = Path(config["exmesh_python"])
     for path in (script, python):
         if not _exists(path):
             raise FileNotFoundError(path)
-    for path in step["outputs"]:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.unlink(missing_ok=True)
+    if step["stage"] == "STAGE2":
+        # run.py creates its output folder itself and refuses an existing one.
+        if Path(step["output_dir"]).exists():
+            raise FileExistsError(f"Stage-II output already exists: {step['output_dir']}")
+    else:
+        for path in step["outputs"]:
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
     if step["stage"] == "PPQ":
         Path(str(step["outputs"][0])).with_suffix(".json").unlink(missing_ok=True)
     command = [str(python), "-u", str(script), *step["args"]]
@@ -250,6 +298,9 @@ def _run_step(step):
         env["PYTHONIOENCODING"] = "utf-8"
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
+    if step["stage"].startswith("STAGE2"):
+        env["PYTHONIOENCODING"] = "utf-8"
+        env.pop("PYTHONPATH", None)
     _job["stage"] = step["stage"]
     _job["step"] = step["name"]
     _job["log_path"] = str(Path(_job["output_dir"]) /
@@ -257,7 +308,7 @@ def _run_step(step):
     _job["log_handle"] = open(_job["log_path"], "w", encoding="utf-8")
     try:
         _job["process"] = subprocess.Popen(
-            command, cwd=str(root), stdout=subprocess.PIPE,
+            command, cwd=str(step.get("cwd") or root), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", bufsize=1, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -273,7 +324,7 @@ def _run_step(step):
 
 
 def _tick(_delta):
-    if _job is None or _job.get("stage") in ("FAILED", "COMPLETE", "CANCELLED"):
+    if _job is None or _job.get("stage") in ("FAILED", "COMPLETE", "CANCELLED", "IMPORT"):
         return
     try:
         events = _job.get("queue")
@@ -284,17 +335,37 @@ def _tick(_delta):
                 break
             _job["lines"].append(line)
             _job["log_handle"].write(line + "\n")
+            if _job["stage"] == "STAGE2" and line.startswith('{"event": "progress"'):
+                _stage2_progress(line)
+                continue
             unreal.log(f"LOD v2 [{_job['step']}] {line}")
-        _job["log_handle"].flush()
+        if not _job["log_handle"].closed:
+            _job["log_handle"].flush()
         process = _job["process"]
         code = process.poll()
         if code is None or not events.empty():
             return
         _job["log_handle"].close()
         step = _job["steps"][_job["index"]]
-        if code != 0 or not _files(*step["outputs"]):
-            missing = [str(p) for p in step["outputs"] if not _exists(p)]
-            raise RuntimeError(f"{step['name']} exit={code}; missing={missing}")
+        try:
+            if code != 0 or not _files(*step["outputs"]):
+                missing = [str(p) for p in step["outputs"] if not _exists(p)]
+                raise RuntimeError(f"{step['name']} exit={code}; missing={missing}")
+            if step["stage"] == "STAGE2":
+                result = json.loads(Path(step["output_dir"], "result.json")
+                                    .read_text(encoding="utf-8"))
+                if result.get("status") != "success":
+                    raise RuntimeError(f"{step['name']}: {result.get('error')}")
+            if step["stage"] == "STAGE2_PREP":
+                report = json.loads(Path(step["outputs"][0]).read_text(encoding="utf-8"))
+                if report.get("status") != "ready":
+                    _drop_stage2_steps(step["lod"], report.get("reason", "skipped"))
+        except Exception as error:
+            if not step.get("optional"):
+                raise
+            unreal.log_warning(f"LOD v2 {step['name']} failed, continuing without "
+                               f"Stage-II for LOD{step['lod']}: {error}")
+            _drop_stage2_steps(step["lod"], str(error))
         _job["index"] += 1
         if _job["index"] == len(_job["steps"]):
             _job["stage"] = "IMPORT"
@@ -307,14 +378,74 @@ def _tick(_delta):
         _finish("FAILED", str(error))
 
 
-def _add_step(steps, stage, name, script, args, outputs):
-    steps.append(dict(stage=stage, name=name, script=script,
+def _stage2_progress(line):
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return
+    stage = event.get("stage", "")
+    if stage == "training":
+        text = f"Stage-II material {event.get('training_percent', 0):.0f}%"
+        unreal.log(f"LOD v2 [{_job['step']}] training "
+                   f"{event.get('completed_iterations')}/{event.get('total_iterations')}")
+    else:
+        text = f"Stage-II material - {stage}"
+        unreal.log(f"LOD v2 [{_job['step']}] {stage}")
+    try:
+        bridge._update_status_widgets(text)
+    except Exception:
+        pass
+
+
+def _drop_stage2_steps(lod, reason):
+    """Remove the remaining Stage-II steps of one LOD (it keeps the baked texture)."""
+    later = _job["steps"][_job["index"] + 1:]
+    kept = [s for s in later if not (s["stage"].startswith("STAGE2") and s.get("lod") == lod)]
+    _job["steps"][_job["index"] + 1:] = kept
+    _job.setdefault("stage2_skipped", {})[str(lod)] = reason
+    unreal.log_warning(f"LOD v2: Stage-II skipped for LOD{lod}: {reason}")
+    _save_state()
+
+
+def _add_step(steps, stage, name, script, args, outputs, **extra):
+    steps.append(dict(stage=stage, name=name, script=str(script),
                       args=[str(a) for a in args],
-                      outputs=[str(p) for p in outputs]))
+                      outputs=[str(p) for p in outputs], **extra))
+
+
+def _environment_rotation(ue_transform):
+    """Row-major 3x3: Stage-II world direction -> Unreal world direction."""
+    rows = (ue_transform or {}).get("R") or ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    return [sum(_OBJ_TO_UE[i][k] * float(rows[k][j]) for k in range(3))
+            for i in range(3) for j in range(3)]
+
+
+def _add_stage2_steps(steps, config, work, dataset, results, ue_transform, optional):
+    python, root = _stage2_paths(config)
+    for lod, (obj, texture) in enumerate(results, 1):
+        folder = work / f"stage2_lod{lod}"
+        report = folder / "input.json"
+        prep_args = ["prepare", "--dataset", dataset, "--mesh", obj, "--texture", texture,
+                     "--output", folder / "input", "--report", report]
+        if optional:
+            prep_args.append("--skip-if-unsupported")
+        _add_step(steps, "STAGE2_PREP", f"lod{lod}_stage2_prepare", STAGE2_ADAPTER,
+                  prep_args, [report], lod=lod, optional=optional)
+        output = folder / "output"
+        _add_step(steps, "STAGE2", f"lod{lod}_stage2", root / "run.py",
+                  ["--input", folder / "input", "--output", output],
+                  [output / name for name in STAGE2_OUTPUTS],
+                  lod=lod, optional=optional, cwd=str(root), output_dir=str(output))
+        if lod == 1:
+            hdr = folder / "environment_ue.hdr"
+            _add_step(steps, "STAGE2_ENV", f"lod{lod}_stage2_environment", STAGE2_ADAPTER,
+                      ["environment", "--npy", output / "environment_linear.npy",
+                       "--output", hdr, "--rotation", *_environment_rotation(ue_transform)],
+                      [hdr], lod=lod, optional=True)
 
 
 def _start(mode, source, ratios, screen_sizes, refine_mode, scale, height=None,
-           ue_transform=None):
+           ue_transform=None, stage2=None, dataset=None):
     global _job, _tick_handle
     if _job and _job.get("stage") not in ("COMPLETE", "FAILED", "CANCELLED"):
         raise RuntimeError("An LOD v2 job is already running")
@@ -413,12 +544,31 @@ def _start(mode, source, ratios, screen_sizes, refine_mode, scale, height=None,
                        "--output", refined, "--mode", refine_mode],
                       [refined.with_suffix(".complete.json")])
             results.append((refined, refined.with_name(refined.stem + "_texture.png")))
+    # Stage-II needs the original multi-view capture, so only the accurate mode.
+    stage2_mode = _stage2_mode(config, stage2)
+    use_stage2 = False
+    if stage2_mode != "off":
+        problem = None
+        if mode != "accurate":
+            problem = "quick mode has no multi-view capture"
+        elif not dataset or not (Path(dataset) / "sparse" / "0").is_dir():
+            problem = f"dataset with sparse/0 not given ({dataset})"
+        elif not stage2_installed(config):
+            problem = "backend or Python not found: " + " / ".join(map(str, _stage2_paths(config)))
+        if problem is None:
+            use_stage2 = True
+            _add_stage2_steps(steps, config, work, _absolute(dataset, "dataset"), results,
+                              ue_transform, optional=(stage2_mode == "auto"))
+        elif stage2_mode == "on" and mode == "accurate":
+            raise RuntimeError(f"Stage-II requested but {problem}")
+        elif mode == "accurate":
+            unreal.log_warning(f"LOD v2: Stage-II material skipped: {problem}")
     from collections import deque
     _job = dict(stage="STARTING", mode=mode, output_dir=str(work),
                 original_obj=str(original_obj), original_texture=str(original_texture),
                 results=[(str(o), str(t)) for o, t in results],
                 ratios=ratios, screen_sizes=screen_sizes, scale=float(scale),
-                ue_transform=ue_transform,
+                ue_transform=ue_transform, stage2=use_stage2, dataset=str(dataset or ""),
                 config=config, steps=steps, index=0, lines=deque(maxlen=50))
     _save_state()
     try:
@@ -430,29 +580,59 @@ def _start(mode, source, ratios, screen_sizes, refine_mode, scale, height=None,
     return str(work)
 
 
-def start_accurate_lod_v2(model_dir, iteration=100, ratios=(0.5, 0.25, 0.1),
+def _dataset_from_model(model):
+    """The -s dataset of an ExMesh run (cfg_args), or None."""
+    import re
+
+    try:
+        text = (Path(model) / "cfg_args").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"source_path=(['\"])(.*?)\1", text)
+    return match.group(2).replace("\\\\", "\\") if match else None
+
+
+def latest_exmesh_run(iteration=100):
+    """Newest ExMesh run folder under the bridge OUTPUT_ROOT with an exported
+    mesh_iter_<iteration>.obj/.png (Run ExMesh, then Import Latest Mesh)."""
+    root = Path(bridge.OUTPUT_ROOT)
+    name = f"mesh_iter_{int(iteration)}"
+    runs = [d for d in root.glob("*") if d.is_dir()
+            and _files(d / "export" / f"{name}.obj", d / "export" / f"{name}.png")]
+    if not runs:
+        raise FileNotFoundError(
+            f"No ExMesh run with export/{name}.obj in {root}. Run ExMesh and export "
+            "first, or give model_dir.")
+    return str(max(runs, key=lambda d: (d / "export" / f"{name}.obj").stat().st_mtime))
+
+
+def start_accurate_lod_v2(model_dir="", iteration=100, ratios=(0.5, 0.25, 0.1),
                           screen_sizes=(1.0, 0.35, 0.15, 0.05),
-                          refine_mode="full", scale=100.0, ue_transform=None):
+                          refine_mode="full", scale=100.0, ue_transform=None,
+                          stage2=None, dataset=None):
     """Use an existing ExMesh run after train.py and export_obj.py complete.
 
     ue_transform: optional {"R", "t", "s"} from
     reconstruction_bridge._compute_ue_transform (up/ground/height alignment);
     when given it replaces the plain scale for the Unreal copies.
+    stage2: "auto" | "on" | "off" | None (settings.json "stage2", default auto):
+    run ExMesh Stage-II on every simplified LOD for Albedo/Roughness/Environment.
+    dataset: the ExMesh dataset (default: source_path of the run's cfg_args).
+    model_dir "" / None: the newest run in the bridge output folder that has
+    export/mesh_iter_<iteration>.obj (so the widget needs no fixed path).
     """
+    if not str(model_dir or "").strip():
+        model_dir = latest_exmesh_run(iteration)
+        unreal.log(f"LOD v2: using latest ExMesh run {model_dir}")
     model = _absolute(model_dir, "model_dir")
     export = model / "export"
     original = export / f"mesh_iter_{int(iteration)}.obj"
     texture = export / f"mesh_iter_{int(iteration)}.png"
     if not _files(original, texture):
         raise FileNotFoundError(f"Export original OBJ/PNG first: {original}")
-    return _start_accurate(model, original, texture, ratios, screen_sizes,
-                           refine_mode, scale, ue_transform)
-
-
-def _start_accurate(model, obj, texture, ratios, sizes, refine, scale, ue_transform=None):
-    # A tuple is used only to carry the immutable export pair into _start.
-    return _start("accurate", (obj, texture, model), ratios, sizes, refine, scale,
-                  ue_transform=ue_transform)
+    return _start("accurate", (original, texture, model), ratios, screen_sizes,
+                  refine_mode, scale, ue_transform=ue_transform, stage2=stage2,
+                  dataset=dataset or _dataset_from_model(model))
 
 
 def start_quick_lod_v2(photo, height_cm=100, ratios=(0.1,),
@@ -474,25 +654,32 @@ def _import_meshes():
     folder = "/Game/ReconstructionBridge/AutoLOD"
     scale = state["scale"]
 
-    def import_pair(obj, tex, name):
+    def import_pair(obj, tex, name, stage2_output=None):
         if state.get("ue_transform"):
             scaled = bridge._create_transformed_obj_for_unreal(Path(obj), state["ue_transform"])
         else:
             scaled = bridge._create_scaled_obj_for_unreal(Path(obj), scale=scale)
         # This makes a copy for UE; PPQ/refine always receive the untouched export OBJ.
-        tex_asset = next((x for x in bridge._import_external_asset(
-            Path(tex), folder, "T_" + name) if isinstance(x, unreal.Texture2D)), None)
         mesh_asset = next((x for x in bridge._import_external_asset(
             Path(scaled), folder, "SM_" + name) if isinstance(x, unreal.StaticMesh)), None)
-        if not mesh_asset or not tex_asset:
+        if not mesh_asset:
             raise RuntimeError(f"Unreal import failed: {name}")
+        if stage2_output is not None:
+            # Same mesh/UV as the baked LOD; only the material changes.
+            _create_stage2_material(mesh_asset, stage2_output, folder, name)
+            return mesh_asset
+        tex_asset = next((x for x in bridge._import_external_asset(
+            Path(tex), folder, "T_" + name) if isinstance(x, unreal.Texture2D)), None)
+        if not tex_asset:
+            raise RuntimeError(f"Unreal import failed: T_{name}")
         bridge.create_material_for_selected_wildmesh(mesh_asset, tex_asset)
         return mesh_asset
 
     base = import_pair(original, texture, tag)
     subsystem = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
     for index, (obj, tex) in enumerate(state["results"], 1):
-        source = import_pair(Path(obj), Path(tex), f"{tag}_LOD{index}")
+        source = import_pair(Path(obj), Path(tex), f"{tag}_LOD{index}",
+                             _stage2_output(state, index))
         if subsystem.set_lod_from_static_mesh(base, index, source, 0, False) < 0:
             raise RuntimeError(f"Could not create LOD{index}")
     if not subsystem.set_lod_screen_sizes(base, state["screen_sizes"]):
@@ -501,9 +688,125 @@ def _import_meshes():
     if count != len(state["results"]) + 1:
         raise RuntimeError(f"Unexpected LOD count: {count}")
     state["asset_path"] = base.get_path_name()
+    _import_stage2_environment(state, folder, tag)
     for asset in unreal.EditorAssetLibrary.list_assets(folder, recursive=False,
                                                        include_folder=False):
         if tag in asset and not unreal.EditorAssetLibrary.save_asset(asset):
             raise RuntimeError(f"Could not save: {asset}")
     unreal.EditorAssetLibrary.sync_browser_to_objects([state["asset_path"]])
     _save_state()
+
+
+# ---------------------------------------------------------------------------
+# Stage-II import (INTEGRATION.md "Output / Color Space / Unreal Material")
+# ---------------------------------------------------------------------------
+
+def _stage2_output(state, lod):
+    """Output folder of a successful Stage-II run for this LOD, else None.
+
+    Imported only when result.json says success and every required file
+    exists (the step already checked exit code 0)."""
+    if not state.get("stage2") or str(lod) in state.get("stage2_skipped", {}):
+        return None
+    output = Path(state["output_dir"]) / f"stage2_lod{lod}" / "output"
+    try:
+        result = json.loads((output / "result.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if result.get("status") != "success" or not _files(*(output / n for n in STAGE2_OUTPUTS)):
+        return None
+    return output
+
+
+def _import_texture(path, name, folder, srgb, compression=None):
+    texture = next((x for x in bridge._import_external_asset(Path(path), folder, name)
+                    if isinstance(x, unreal.Texture2D)), None)
+    if texture is None:
+        raise RuntimeError(f"Unreal import failed: {name}")
+    texture.set_editor_property("srgb", srgb)
+    if compression is not None:
+        texture.set_editor_property("compression_settings", compression)
+    unreal.EditorAssetLibrary.save_loaded_asset(texture)
+    return texture
+
+
+def _create_stage2_material(mesh, output, folder, name):
+    """Albedo (sRGB) -> Base Color, Roughness (linear, R) -> Roughness,
+    Metallic 0, Specular 0.5, Normal empty. Environment is never baked in."""
+    lib = unreal.MaterialEditingLibrary
+    albedo = _import_texture(output / "albedo.png", f"T_{name}_Albedo", folder, True)
+    roughness = _import_texture(output / "roughness.png", f"T_{name}_Roughness", folder,
+                                False, unreal.TextureCompressionSettings.TC_MASKS)
+    path = f"{folder}/M_{name}_Stage2"
+    material = unreal.EditorAssetLibrary.load_asset(path)
+    if material is None:
+        material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            f"M_{name}_Stage2", folder, unreal.Material, unreal.MaterialFactoryNew())
+    else:
+        lib.delete_all_material_expressions(material)
+
+    def sample(texture, sampler, y):
+        node = lib.create_material_expression(material, unreal.MaterialExpressionTextureSample,
+                                              -400, y)
+        node.set_editor_property("texture", texture)
+        node.set_editor_property("sampler_type", sampler)
+        return node
+
+    lib.connect_material_property(sample(albedo, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, 0),
+                                  "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
+    lib.connect_material_property(sample(roughness, unreal.MaterialSamplerType.SAMPLERTYPE_MASKS, 250),
+                                  "R", unreal.MaterialProperty.MP_ROUGHNESS)
+    for value, prop, y in ((0.0, unreal.MaterialProperty.MP_METALLIC, 500),
+                           (0.5, unreal.MaterialProperty.MP_SPECULAR, 600)):
+        constant = lib.create_material_expression(material, unreal.MaterialExpressionConstant,
+                                                  -200, y)
+        constant.set_editor_property("r", value)
+        lib.connect_material_property(constant, "", prop)
+    lib.recompile_material(material)
+    mesh.set_material(0, material)
+    unreal.EditorAssetLibrary.save_loaded_asset(material)
+    unreal.EditorAssetLibrary.save_loaded_asset(mesh)
+    unreal.log(f"Stage-II material: {material.get_path_name()}")
+    return material
+
+
+def _import_stage2_environment(state, folder, tag):
+    """LOD1's environment as an HDR TextureCube (not wired into any material)."""
+    hdr = Path(state["output_dir"]) / "stage2_lod1" / "environment_ue.hdr"
+    if _stage2_output(state, 1) is None or not _exists(hdr):
+        return None
+    cube = next((x for x in bridge._import_external_asset(hdr, folder, f"HDR_{tag}_Stage2Env")
+                 if isinstance(x, unreal.TextureCube)), None)
+    if cube is None:
+        unreal.log_warning(f"Stage-II environment import failed: {hdr}")
+        return None
+    state["environment_asset"] = cube.get_path_name()
+    unreal.log(f"Stage-II environment cubemap: {state['environment_asset']}")
+    if state["config"].get("stage2_skylight"):
+        apply_stage2_skylight(cube)
+    return cube
+
+
+def apply_stage2_skylight(cubemap=None):
+    """Point a SkyLight of the current level at a Stage-II environment cubemap
+    (default: the latest job's). Spawns one if the level has none.
+    Up is aligned; rotate with the SkyLight's Source Cubemap Angle if needed."""
+    if cubemap is None:
+        state = _job or (json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+                         if _STATE_FILE.is_file() else {})
+        path = state.get("environment_asset")
+        if not path:
+            raise RuntimeError("No Stage-II environment cubemap in the latest LOD v2 job")
+        cubemap = unreal.EditorAssetLibrary.load_asset(path)
+    elif isinstance(cubemap, str):
+        cubemap = unreal.EditorAssetLibrary.load_asset(cubemap)
+    actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    sky = next((a for a in actors.get_all_level_actors() if isinstance(a, unreal.SkyLight)), None)
+    if sky is None:
+        sky = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 0))
+    component = sky.get_editor_property("light_component")
+    component.set_editor_property("source_type", unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
+    component.set_editor_property("cubemap", cubemap)
+    component.recapture_sky()
+    unreal.log(f"SkyLight {sky.get_actor_label()} uses {cubemap.get_path_name()}")
+    return sky
