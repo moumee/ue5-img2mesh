@@ -483,6 +483,17 @@ def _start(mode, source, ratios, screen_sizes, refine_mode, scale, height=None,
         original_obj = _absolute(original_obj, "original_obj")
         original_texture = _absolute(original_texture, "original_texture")
         cameras = model / "cameras.json"
+        if not _files(original_obj, original_texture):
+            iteration = int(original_obj.stem.rsplit("_", 1)[-1])
+            _add_step(
+                steps, "EXPORT", "export_original",
+                "scripts/export_obj.py",
+                ["--model_path", model,
+                 "--iteration", iteration,
+                 "--output_dir", model / "export"],
+                [original_obj, original_obj.with_suffix(".mtl"),
+                 original_texture],
+            )
     else:
         photo = _absolute(source, "photo")
         if not _exists(photo):
@@ -507,8 +518,11 @@ def _start(mode, source, ratios, screen_sizes, refine_mode, scale, height=None,
         unreal.log(f"Quick mode generator: {stage.lower()}")
         cameras = None
     if mode == "accurate" and _exists(cameras):
-        fingerprint = _fingerprint(original_obj, original_texture, cameras)
-        energy = work.parent / "cache" / "ppq" / f"{fingerprint}.npy"
+        if _files(original_obj, original_texture):
+            fingerprint = _fingerprint(original_obj, original_texture, cameras)
+            energy = work.parent / "cache" / "ppq" / f"{fingerprint}.npy"
+        else:
+            energy = work / "photometric_energy.npy"
         energy.parent.mkdir(parents=True, exist_ok=True)
         if not _files(energy, energy.with_suffix(".json")):
             _add_step(steps, "PPQ", "ppq",
@@ -628,8 +642,8 @@ def start_accurate_lod_v2(model_dir="", iteration=100, ratios=(0.5, 0.25, 0.1),
     export = model / "export"
     original = export / f"mesh_iter_{int(iteration)}.obj"
     texture = export / f"mesh_iter_{int(iteration)}.png"
-    if not _files(original, texture):
-        raise FileNotFoundError(f"Export original OBJ/PNG first: {original}")
+    #if not _files(original, texture):
+        #raise FileNotFoundError(f"Export original OBJ/PNG first: {original}")
     return _start("accurate", (original, texture, model), ratios, screen_sizes,
                   refine_mode, scale, ue_transform=ue_transform, stage2=stage2,
                   dataset=dataset or _dataset_from_model(model))
