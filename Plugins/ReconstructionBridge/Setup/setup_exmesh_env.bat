@@ -26,7 +26,8 @@ rem  RTX 20-40 get torch 2.5.1+cu121 and Setup\wheels; RTX 50 (Blackwell, comput
 rem  capability 12) is not supported by that torch, so it gets torch 2.7.1+cu128 and
 rem  Setup\wheels\cu128. Set RB_TORCH_VARIANT=cu121 or cu128 to override the detection.
 rem
-rem  Usage:  setup_exmesh_env.bat [all^|exmesh^|exmesh-src^|prep^|colmap^|pixal3d]   (default: all)
+rem  Usage:  setup_exmesh_env.bat [all^|exmesh^|envs^|exmesh-src^|prep^|colmap^|pixal3d]   (default: all)
+rem          envs = exmesh + prep (e.g. to switch both to the RTX 50 PyTorch)
 rem  Existing conda envs are reused, never deleted.
 rem ---------------------------------------------------------------------------
 setlocal EnableExtensions
@@ -94,6 +95,9 @@ if /I "%TARGET%"=="all" (
     call :setup_pixal3d || goto :fail
 ) else if /I "%TARGET%"=="exmesh" (
     call :setup_exmesh || goto :fail
+) else if /I "%TARGET%"=="envs" (
+    call :setup_exmesh || goto :fail
+    call :setup_prep || goto :fail
 ) else if /I "%TARGET%"=="exmesh-src" (
     set "FROM_SOURCE=1"
     call :setup_exmesh || goto :fail
@@ -102,7 +106,7 @@ if /I "%TARGET%"=="all" (
 ) else if /I "%TARGET%"=="pixal3d" (
     call :setup_pixal3d || goto :fail
 ) else (
-    echo [ERROR] unknown target "%TARGET%". Use all, exmesh, exmesh-src, prep, colmap or pixal3d.
+    echo [ERROR] unknown target "%TARGET%". Use all, exmesh, envs, exmesh-src, prep, colmap or pixal3d.
     exit /b 1
 )
 echo.

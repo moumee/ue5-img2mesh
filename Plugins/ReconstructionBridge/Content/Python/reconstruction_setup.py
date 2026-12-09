@@ -23,6 +23,7 @@ SETUP_BAT = PLUGIN_ROOT / "Setup" / "setup_exmesh_env.bat"
 EXMESH_ROOT = PLUGIN_ROOT / "ThirdParty" / "ExMesh"
 PIXAL3D_ITEM = 'Pixal3D quick generation (ComfyUI, "comfyui" conda env)'
 NUMBA_ITEM = 'Numba in the "exmesh" conda env (faster LOD simplification)'
+RTX50_ITEM = 'PyTorch for RTX 50 GPUs (CUDA 12.8) in the "exmesh" and "rb_prep" conda envs'
 MINICONDA_URL = "https://docs.conda.io/en/latest/miniconda.html"
 TITLE = "Reconstruction Bridge Setup"
 
@@ -68,6 +69,10 @@ def missing_components():
         missing.append(NUMBA_ITEM)
     if not reconstruction_prepare.prep_python().is_file():
         missing.append('Preprocessing env ("rb_prep" conda env)')
+    if _needs_cuda_12_8() and any(
+            python.is_file() and _torch_cuda(python) < (12, 8)
+            for python in (exmesh_python, reconstruction_prepare.prep_python())):
+        missing.append(RTX50_ITEM)
     if reconstruction_prepare.colmap_executable() is None:
         missing.append("COLMAP")
     if not pixal3d_ready():
@@ -78,6 +83,37 @@ def missing_components():
 def _has_package(python, package):
     """True when the conda env of this python.exe has the package (no subprocess)."""
     return (Path(python).parent / "Lib" / "site-packages" / package / "__init__.py").is_file()
+
+
+def _gpu_compute_capability():
+    """Major compute capability of the first NVIDIA GPU (nvidia-smi), or None."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        return int(out.split()[0].split(".")[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _needs_cuda_12_8():
+    """RTX 50 (Blackwell, compute capability 12) has no kernels in torch builds before CUDA 12.8."""
+    major = _gpu_compute_capability()
+    return major is not None and major >= 10
+
+
+def _torch_cuda(python):
+    """CUDA version of the torch in the conda env of this python.exe, e.g. (12, 1); (0, 0) if unknown."""
+    version = Path(python).parent / "Lib" / "site-packages" / "torch" / "version.py"
+    try:
+        for line in version.read_text(encoding="utf-8").splitlines():
+            if line.startswith("cuda"):
+                value = line.split("=", 1)[1].strip().strip("'\"")
+                return tuple(int(x) for x in value.split(".")[:2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return (0, 0)
 
 
 def pixal3d_ready():
@@ -100,6 +136,8 @@ def setup_target(missing):
         return "pixal3d"
     if missing == [NUMBA_ITEM]:
         return "exmesh"
+    if missing and set(missing) <= {RTX50_ITEM, NUMBA_ITEM}:
+        return "envs"
     return "all"
 
 
@@ -143,6 +181,10 @@ def run_setup():
     elif target == "exmesh":
         size = ("Setup opens a console window and installs the missing Python packages "
                 'into the "exmesh" conda env. It takes a few minutes.\n')
+    elif target == "envs":
+        size = ('Setup opens a console window and replaces PyTorch in the "exmesh" and "rb_prep" '
+                "conda envs with the CUDA 12.8 build RTX 50 GPUs need (about 7 GB). "
+                "It takes 10-20 minutes.\n")
     else:
         size = ("Setup opens a console window and downloads about 20-25 GB "
                 "(PyTorch x3, COLMAP, Pixal3D models). It takes 20-60 minutes.\n")
@@ -150,7 +192,7 @@ def run_setup():
         TITLE,
         status
         + "\n\n" + size
-        + "Requires an NVIDIA GPU (RTX 20-40 series) and driver 580 or newer (CUDA 13).\n\n"
+        + "Requires an NVIDIA GPU (RTX 20 series or newer) and driver 580 or newer (CUDA 13).\n\n"
         "When the console says \"Setup finished.\", restart the editor.\n\n"
         "Start setup now?",
         unreal.AppMsgType.YES_NO,
@@ -187,7 +229,7 @@ def _prompt_now():
         + "). Run Tools > Reconstruction Bridge Setup..."
     )
     flag = _skip_prompt_flag()
-    if flag.is_file():
+    if flag.is_file() and RTX50_ITEM not in missing:  # the old torch does not run at all on RTX 50
         return
     answer = unreal.EditorDialog.show_message(
         TITLE,
