@@ -914,6 +914,19 @@ def validate_dataset(dataset_path=None):
 
 
     )
+    
+    message = (
+        f"Images: {report['image_count']}\n"
+        f"Masks: {report['mask_count']}\n"
+        f"Image sizes: {', '.join(report['image_sizes'])}\n"
+        f"Missing masks: {missing_count}\n"
+        f"Size mismatches: {mismatch_count}"
+    )
+    unreal.EditorDialog.show_message(
+        "Dataset Validation",
+        message,
+        unreal.AppMsgType.OK
+    )
 
 
 
