@@ -2,6 +2,8 @@
 
 The wheels in this folder are compiled, unmodified builds of the projects below
 (Python 3.11, torch 2.5.1+cu121, Windows x64), built with `../build_exmesh_wheels.bat`.
+`cu128/` holds the same projects built for RTX 50 GPUs (torch 2.7.1+cu128, sm_120),
+with `../build_exmesh_wheels.bat cu128`; the notices below apply to both.
 They are redistributed under each project's own license; full texts are in `licenses/`.
 
 | Wheel | Source | License |

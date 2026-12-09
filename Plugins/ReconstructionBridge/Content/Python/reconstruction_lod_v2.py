@@ -129,7 +129,7 @@ def _quick_generator(config):
 #   "stage2": "auto" (default) | "on" | "off"
 #   "stage2_root":   backend folder   (default ThirdParty/ExMeshStage2)
 #   "stage2_python": python.exe with CUDA torch + nvdiffrast + numpy + Pillow
-#                    (default: exmesh_python; RTX 50 needs a torch cu128 env)
+#                    (default: exmesh_python, which is torch cu128 on RTX 50)
 #   "stage2_skylight": true -> point a SkyLight in the level at the result
 # ---------------------------------------------------------------------------
 STAGE2_ADAPTER = Path(__file__).resolve().with_name("stage2_external.py")

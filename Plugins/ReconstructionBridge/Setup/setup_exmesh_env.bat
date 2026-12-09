@@ -14,13 +14,17 @@ rem               10 GB of weights (runs setup_pixal3d.bat)
 rem
 rem  Requirements (install first):
 rem    - Miniconda (or Anaconda / Miniforge)
-rem    - git, NVIDIA GPU (RTX 20 series or newer, RTX 50 not supported) + driver
-rem      (580 or newer for Pixal3D, which uses CUDA 13)
+rem    - git, NVIDIA GPU (RTX 20 series or newer) + driver (580 or newer for
+rem      Pixal3D, which uses CUDA 13; RTX 50 needs 570 or newer)
 rem
 rem  The CUDA extensions (simple-knn, diff-plane-rasterization, nvdiffrast,
 rem  pytorch3d) are installed from the prebuilt wheels in Setup\wheels (committed
 rem  to git), so CUDA Toolkit and Visual Studio are NOT needed. "exmesh-src" compiles them from
-rem  source instead (needs CUDA Toolkit 12.1 + VS 2022 C++ Build Tools).
+rem  source instead (needs CUDA Toolkit 12.1, 12.8 for RTX 50, + VS 2022 C++ Build Tools).
+rem
+rem  RTX 20-40 get torch 2.5.1+cu121 and Setup\wheels; RTX 50 (Blackwell, compute
+rem  capability 12) is not supported by that torch, so it gets torch 2.7.1+cu128 and
+rem  Setup\wheels\cu128. Set RB_TORCH_VARIANT=cu121 or cu128 to override the detection.
 rem
 rem  Usage:  setup_exmesh_env.bat [all^|exmesh^|exmesh-src^|prep^|colmap^|pixal3d]   (default: all)
 rem  Existing conda envs are reused, never deleted.
@@ -43,6 +47,21 @@ set "TORCH_INDEX=https://download.pytorch.org/whl/cu121"
 
 rem Prebuilt CUDA extension wheels (built by Setup\build_exmesh_wheels.bat, committed to git).
 set "WHEEL_DIR=%~dp0wheels"
+
+rem ---- RTX 50: torch cu128 + wheels\cu128 ---------------------------------------
+set "TORCH_VARIANT=%RB_TORCH_VARIANT%"
+if not defined TORCH_VARIANT (
+    set "TORCH_VARIANT=cu121"
+    for /f "usebackq tokens=1 delims=." %%M in (`nvidia-smi --query-gpu^=compute_cap --format^=csv^,noheader 2^>nul`) do (
+        echo %%M| findstr /r "^[0-9][0-9]*$" >nul && if %%M GEQ 10 set "TORCH_VARIANT=cu128"
+    )
+)
+if /I "%TORCH_VARIANT%"=="cu128" (
+    set "TORCH_PKGS=torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1"
+    set "TORCH_INDEX=https://download.pytorch.org/whl/cu128"
+    set "WHEEL_DIR=%~dp0wheels\cu128"
+)
+echo PyTorch variant: %TORCH_VARIANT%
 set "WHEELS=simple_knn-0.0.0-cp311-cp311-win_amd64.whl diff_plane_rasterization-0.0.0-cp311-cp311-win_amd64.whl nvdiffrast-0.4.0-cp311-cp311-win_amd64.whl pytorch3d-0.7.9-cp311-cp311-win_amd64.whl"
 set "NVDIFFRAST_REF=v0.4.0"
 set "PYTORCH3D_REF=v0.7.9"
