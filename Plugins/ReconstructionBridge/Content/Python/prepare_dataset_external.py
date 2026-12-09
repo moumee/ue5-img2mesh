@@ -69,6 +69,8 @@ def parse_args():
     parser.add_argument("--colmap", default=os.environ.get("COLMAP_EXE", ""),
                         help="COLMAP executable (COLMAP.bat / colmap.exe)")
     parser.add_argument("--camera", default="OPENCV", help="COLMAP camera model")
+    parser.add_argument("--background-features", action="store_true",
+                        help="COLMAP: match features on the whole images, not only on the object")
     parser.add_argument("--matcher", default="auto", choices=("auto", "exhaustive", "sequential"),
                         help="auto = exhaustive up to 200 images, sequential above")
     parser.add_argument("--sift-peak", type=float, default=0.002,
@@ -84,7 +86,8 @@ def parse_args():
     parser.add_argument("--exmesh-python", default=os.environ.get("EXMESH_PYTHON", ""),
                         help="python.exe of the exmesh env (default: <conda>/envs/exmesh next to this env)")
     parser.add_argument("--pgsr-iters", type=int, default=5000, help="PGSR training iterations")
-    parser.add_argument("--pgsr-res", type=int, default=2, help="PGSR image downscale factor")
+    parser.add_argument("--pgsr-res", type=int, default=1,
+                        help="PGSR image downscale factor (1 = the prepared images, at most --max-size)")
     parser.add_argument("--pgsr-voxel", type=float, default=0.008,
                         help="TSDF voxel size, relative to the padded object half size")
     parser.add_argument("--pgsr-faces", type=int, default=100000, help="max faces of the PGSR mesh")
@@ -227,27 +230,40 @@ def _count_registered(model_dir):
         return int(np.frombuffer(f.read(8), dtype=np.uint64)[0])
 
 
-def step_colmap(args, src, out):
-    colmap = _find_colmap(args.colmap)
-    log(f"colmap: using {colmap}")
-    input_dir = out / "input"
-    if not any(input_dir.glob("*.png")):
-        raise RuntimeError(f"no frames in {input_dir} (run the frames step first)")
+def _object_feature_masks(args, input_dir, mask_dir):
+    """COLMAP feature masks (<image name>.png, white = use): the object mask dilated by 2% of the image."""
+    import cv2
 
-    work = out / "distorted"
-    if work.exists():
-        shutil.rmtree(work)
+    mask_dir.mkdir(parents=True)
+    session = _create_rembg_session(args.mask_model)
+    files = sorted(input_dir.glob("*.png"))
+    for i, path in enumerate(files):
+        with Image.open(path) as img:
+            rgb = np.array(img.convert("RGB"))
+        mask = make_mask(rgb, session, 0)
+        r = max(1, int(0.02 * max(mask.shape)))
+        mask = cv2.dilate(mask, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+        Image.fromarray(mask.astype(np.uint8), "L").save(mask_dir / f"{path.name}.png")
+        if i % 20 == 0 or i == len(files) - 1:
+            log(f"colmap: object mask {i + 1}/{len(files)}")
+    return mask_dir
+
+
+def _colmap_sfm(args, colmap, input_dir, work, mask_dir):
+    """Features, matching and mapping into work/ -> (largest model folder, registered images) or (None, 0)."""
     (work / "sparse").mkdir(parents=True)
     db = work / "database.db"
     gpu = "0" if args.no_gpu else "1"
-
-    _run([colmap, "feature_extractor",
-          "--database_path", db,
-          "--image_path", input_dir,
-          "--ImageReader.single_camera", "1",
-          "--ImageReader.camera_model", args.camera,
-          "--SiftExtraction.peak_threshold", str(args.sift_peak),
-          "--FeatureExtraction.use_gpu", gpu], "colmap feature_extractor")
+    extract = [colmap, "feature_extractor",
+               "--database_path", db,
+               "--image_path", input_dir,
+               "--ImageReader.single_camera", "1",
+               "--ImageReader.camera_model", args.camera,
+               "--SiftExtraction.peak_threshold", str(args.sift_peak),
+               "--FeatureExtraction.use_gpu", gpu]
+    if mask_dir is not None:
+        extract += ["--ImageReader.mask_path", mask_dir]
+    _run(extract, "colmap feature_extractor")
 
     num_frames = len(list(input_dir.glob("*.png")))
     matcher = args.matcher
@@ -266,14 +282,43 @@ def step_colmap(args, src, out):
           "--Mapper.init_min_num_inliers", "50",
           "--Mapper.abs_pose_min_num_inliers", "15",
           "--Mapper.ba_global_function_tolerance", "0.000001"], "colmap mapper")
-
     models = [d for d in (work / "sparse").iterdir() if d.is_dir()]
     if not models:
+        return None, 0
+    best = max(models, key=_count_registered)
+    return best, _count_registered(best)
+
+
+def step_colmap(args, src, out):
+    colmap = _find_colmap(args.colmap)
+    log(f"colmap: using {colmap}")
+    input_dir = out / "input"
+    if not any(input_dir.glob("*.png")):
+        raise RuntimeError(f"no frames in {input_dir} (run the frames step first)")
+
+    work = out / "distorted"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    total = len(list(input_dir.glob("*.png")))
+
+    best = registered = None
+    if not args.background_features:
+        # Match only features on the object (and a margin around it). When the object is moved or turned
+        # between passes of a capture, background features register each pass in a different place
+        # relative to the object; the passes then disagree on where the object is and training
+        # averages them into a blob.
+        mask_dir = _object_feature_masks(args, input_dir, work / "object_masks")
+        best, registered = _colmap_sfm(args, colmap, input_dir, work / "object", mask_dir)
+        log(f"colmap: object features registered {registered}/{total} images")
+        if registered < total * 0.7:
+            log("colmap: too few images with object features only, matching the whole images")
+            best = None
+    if best is None:
+        best, registered = _colmap_sfm(args, colmap, input_dir, work / "full", None)
+    if best is None:
         raise RuntimeError("COLMAP could not reconstruct any camera. "
                            "Use more overlapping photos / slower camera motion.")
-    best = max(models, key=_count_registered)
-    registered = _count_registered(best)
-    total = num_frames
     log(f"colmap: model {best.name} registered {registered}/{total} images")
     if registered < max(3, int(total * 0.3)):
         raise RuntimeError(
@@ -282,7 +327,7 @@ def step_colmap(args, src, out):
     if registered < total * 0.7:
         log("colmap: WARNING only part of the images were registered")
 
-    for name in ("images", "sparse"):
+    for name in ("images", "sparse", "rejected"):  # rejected/: photos the init step left out of the old model
         if (out / name).exists():
             shutil.rmtree(out / name)
     _run([colmap, "image_undistorter",
@@ -456,6 +501,169 @@ def _object_bounds(views, masks, points3d):
     center = np.linalg.solve(A, b)
     half = 0.35 * np.median(np.linalg.norm(np.asarray(centers) - center, axis=1))
     return center, half
+
+
+def _mask_in_frame(mask, margin=0.01):
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 0.02 * mask.size:
+        return False
+    h, w = mask.shape
+    m = margin * max(h, w)
+    return xs.min() > m and ys.min() > m and xs.max() < w - 1 - m and ys.max() < h - 1 - m
+
+
+def _rough_center_radius(views, masks):
+    """Point nearest to every view's ray through its mask centroid, and a bounding radius from the
+    silhouette half-angles of the views that show the whole object. Only a starting box for the hull."""
+    import math
+
+    A, b, rays = np.zeros((3, 3)), np.zeros(3), []
+    for view, mask in zip(views, masks):
+        fx, fy, cx, cy = view["K"]
+        ys, xs = np.nonzero(mask)
+        step = max(1, len(xs) // 20000)
+        pix = np.stack([(xs[::step] + 0.5 - cx) / fx, (ys[::step] + 0.5 - cy) / fy, np.ones(len(xs[::step]))])
+        r = view["R"].T @ pix
+        r /= np.linalg.norm(r, axis=0)
+        d = view["R"].T @ np.array([(xs.mean() + 0.5 - cx) / fx, (ys.mean() + 0.5 - cy) / fy, 1.0])
+        d /= np.linalg.norm(d)
+        P = np.eye(3) - np.outer(d, d)
+        A += P
+        b += P @ view["C"]
+        rays.append(r)
+    center = np.linalg.solve(A, b)
+    radii = []
+    for view, mask, r in zip(views, masks, rays):
+        if _mask_in_frame(mask):
+            axis = center - view["C"]
+            dist = np.linalg.norm(axis)
+            radii.append(dist * math.sin(math.acos(np.clip(((axis / dist) @ r).min(), -1, 1))))
+    if not radii:
+        raise RuntimeError("no photo shows the whole object inside the frame")
+    return center, float(np.percentile(radii, 90))
+
+
+def _carve(views, masks, use, center, half, res):
+    axis = np.linspace(-half, half, res)
+    grid = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), -1).reshape(-1, 3) + center
+    inside = np.zeros(len(grid), np.int32)
+    seen = np.zeros(len(grid), np.int32)
+    for view, mask in ((v, m) for v, m, ok in zip(views, masks, use) if ok):
+        u, v, ok = _project(view, grid)
+        seen += ok
+        inside[ok] += mask[v[ok].astype(np.int32), u[ok].astype(np.int32)]
+    n = int(use.sum())
+    keep = (seen >= 0.3 * n) & (inside >= seen - max(1, int(0.05 * n)))
+    return grid[keep]
+
+
+def _hull_agreement(views, masks, hull):
+    """Share of the hull voxels that project inside each view's mask."""
+    agreement = np.zeros(len(views))
+    for i, (view, mask) in enumerate(zip(views, masks)):
+        u, v, ok = _project(view, hull)
+        if ok.any():
+            agreement[i] = mask[v[ok].astype(np.int32), u[ok].astype(np.int32)].mean()
+    return agreement
+
+
+def _grow_consistent(views, masks, seed, center, radius, res=80, window=12, threshold=0.75):
+    """Visual hull that starts from the photos taken around the seed and grows to every photo whose mask
+    agrees with it. Returns (consistent views, agreement, hull voxel centers, voxel size)."""
+    half = 1.5 * radius
+    use = np.zeros(len(views), bool)
+    use[max(0, seed - window):seed + window + 1] = True
+    grown = 0
+    for _ in range(10):
+        hull = _carve(views, masks, use, center, half, res)
+        if len(hull) < 50:
+            return None
+        # few photos from similar directions leave a long cone that always reaches the box
+        if use.sum() >= 20 and grown < 2 and np.abs(hull - center).max() >= half * (1 - 2 / res):
+            half *= 1.5
+            grown += 1
+            continue
+        agreement = _hull_agreement(views, masks, hull)
+        new_use = agreement >= threshold
+        new_use[seed] = True
+        center = (hull.min(0) + hull.max(0)) / 2
+        if (new_use == use).all():
+            break
+        use = new_use
+    return use, agreement, hull, 2 * half / (res - 1)
+
+
+def _consistent_views(views, masks):
+    """Find the largest group of photos whose masks agree on one object.
+
+    COLMAP sometimes joins parts of a capture with a wrong relative pose (extreme close-ups can break the
+    chain of matches). Each part is self-consistent, but the object is in a different place in each, and
+    training on all of them averages the parts into a blob. The visual hull of the masks shows it: a view
+    from the wrong part sees only a small share of the hull inside its mask. Returns (keep, agreement,
+    center, half size of a box around the object)."""
+    for view in views:
+        view["C"] = -view["R"].T @ view["t"]
+    center, radius = _rough_center_radius(views, masks)
+    best = None
+    for seed in range(0, len(views), max(1, len(views) // 8)):
+        found = _grow_consistent(views, masks, seed, center, radius)
+        if found is not None and (best is None or found[0].sum() > best[0].sum()):
+            best = found
+        if best is not None and best[0].sum() == len(views):
+            break
+    if best is None:
+        raise RuntimeError("the masks do not agree on any volume (check the masks and the COLMAP poses)")
+    keep, agreement, hull, voxel = best
+    lo, hi = hull.min(0) - voxel, hull.max(0) + voxel
+    return keep, agreement, (lo + hi) / 2, (hi - lo).max() / 2 * 1.25
+
+
+def _drop_views(out, views, masks, keep):
+    """Remove the rejected photos from sparse/0 (the full model is kept in sparse/0_all) and move their
+    image, mask and depth files to rejected/, so every later step uses the consistent photos only."""
+    from depth_anything_3.utils.read_write_model import read_model, write_model
+
+    sparse = out / "sparse" / "0"
+    backup = out / "sparse" / "0_all"
+    if not backup.exists():
+        shutil.copytree(sparse, backup)
+    cameras, images, points3d = read_model(str(sparse))
+    kept_ids = {v["id"] for v, k in zip(views, keep) if k}
+    images = {i: im for i, im in images.items() if i in kept_ids}
+    tracks = {}
+    for pid, p in points3d.items():
+        sel = np.isin(p.image_ids, list(kept_ids))
+        if sel.sum() >= 2:
+            tracks[pid] = p._replace(image_ids=p.image_ids[sel], point2D_idxs=p.point2D_idxs[sel])
+    write_model(cameras, images, tracks, str(sparse), ext=".bin")
+    rejected = out / "rejected"
+    for view, k in zip(views, keep):
+        if k:
+            continue
+        stem = Path(view["name"]).stem
+        for folder, pattern in (("images", view["name"]), ("mask", f"{stem}.png"),
+                                ("mono_priors/da3", f"{stem}.npz")):
+            src = out / folder / pattern
+            if src.is_file():
+                (rejected / folder).mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(rejected / folder / pattern))
+    views[:] = [v for v, k in zip(views, keep) if k]
+    masks[:] = [m for m, k in zip(masks, keep) if k]
+
+
+def _restore_rejected(out):
+    """Undo _drop_views so the check starts again from every registered photo."""
+    backup = out / "sparse" / "0_all"
+    if backup.exists():
+        shutil.rmtree(out / "sparse" / "0")
+        shutil.copytree(backup, out / "sparse" / "0")
+    rejected = out / "rejected"
+    if rejected.exists():
+        for f in [f for f in rejected.rglob("*") if f.is_file()]:
+            dst = out / f.relative_to(rejected)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dst))
+        shutil.rmtree(rejected)
 
 
 def _hull_mesh(args, views, masks, center, half):
@@ -649,9 +857,24 @@ def _save_init_mesh(mesh, out, max_faces, tag):
 
 
 def step_init(args, src, out):
+    _restore_rejected(out)
     views, points3d = _load_cameras(out)
     masks = _load_masks(out, views)
-    center, half = _object_bounds(views, masks, points3d)
+    try:
+        keep, agreement, center, half = _consistent_views(views, masks)
+    except RuntimeError as exc:
+        log(f"init: WARNING view consistency check failed, using every photo: {exc}")
+        center, half = _object_bounds(views, masks, points3d)
+    else:
+        if not keep.all():
+            names = [Path(v["name"]).stem for v, k in zip(views, keep) if not k]
+            log(f"init: {len(names)} of {len(views)} photos disagree with the others "
+                f"(wrong COLMAP pose or bad mask), left out: {' '.join(names)}")
+            if keep.sum() < max(10, 0.3 * len(views)):
+                raise RuntimeError(f"only {int(keep.sum())} of {len(views)} photos agree on one object; "
+                                   "the capture is probably split into parts COLMAP could not join")
+            _drop_views(out, views, masks, keep)
+        log(f"init: {len(views)} consistent photos, object box half size {half:.3f}")
     if args.init == "pgsr":
         try:
             mesh = _pgsr_mesh(args, out, views, center, half)
