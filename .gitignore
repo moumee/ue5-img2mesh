@@ -138,6 +138,8 @@ logs/
 # Local datasets
 data/
 datasets/
+# ...but the ExMesh Stage-II backend has a Python package named data
+!Plugins/ReconstructionBridge/ThirdParty/ExMeshStage2/data/
 
 # Uncomment if model weights should NOT be committed.
 # Prefer Git LFS if weights need to be version-controlled.
