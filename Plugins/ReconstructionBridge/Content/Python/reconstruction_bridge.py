@@ -446,6 +446,26 @@ def _resolve_dataset_path(dataset_path=None):
 
 
 
+def _check_initial_mesh(dataset):
+    """ExMesh starts from a unit sphere at the origin when the dataset has no
+    mesh.ply. That only fits normalized datasets such as DTU; for a COLMAP
+    capture it gives a small sphere, so refuse to start instead."""
+    if (Path(dataset) / "mesh.ply").is_file():
+        return True
+    message = (
+        "The dataset has no initial mesh (mesh.ply):\n"
+        f"{dataset}\n\n"
+        "Without it ExMesh starts from a small sphere and cannot reconstruct the object. "
+        "Preprocessing probably stopped before the initial mesh step "
+        "(see prepare.log in the dataset folder).\n\n"
+        "Give the source video or photo folder as the dataset path to prepare it again, "
+        "or delete this dataset folder first."
+    )
+    unreal.log_error(message)
+    unreal.EditorDialog.show_message("Dataset Error", message, unreal.AppMsgType.OK)
+    return False
+
+
 def validate_dataset(dataset_path=None):
 
 
@@ -2187,6 +2207,9 @@ def start_exmesh_run(
 
 
 
+        return
+
+    if not _check_initial_mesh(selected_dataset):
         return
 
 
@@ -8783,6 +8806,8 @@ def start_auto_lod_pipeline(
     selected_dataset = _resolve_dataset_path(dataset_path)
     if not selected_dataset.is_dir():
         unreal.log_error(f"Dataset not found: {selected_dataset}")
+        return
+    if not _check_initial_mesh(selected_dataset):
         return
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")

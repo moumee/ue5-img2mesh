@@ -620,7 +620,34 @@ def latest_exmesh_run(iteration=100):
     return str(max(runs, key=lambda d: (d / "export" / f"{name}.obj").stat().st_mtime))
 
 
-def start_accurate_lod_v2(model_dir="", iteration=100, ratios=(0.5, 0.25, 0.1),
+def _checkpoint_iterations(model):
+    """Iterations with a saved ExMesh checkpoint (point_cloud/iteration_<n>)."""
+    found = []
+    for path in (Path(model) / "point_cloud").glob("iteration_*"):
+        suffix = path.name.rsplit("_", 1)[-1]
+        if suffix.isdigit() and (path / "model_state_dict.pt").is_file():
+            found.append(int(suffix))
+    return sorted(found)
+
+
+def latest_trained_exmesh_run():
+    """(run folder, last checkpoint iteration) of the newest trained ExMesh run
+    under the bridge OUTPUT_ROOT. The OBJ export is done by the LOD job if missing."""
+    root = Path(bridge.OUTPUT_ROOT)
+    runs = []
+    for run in root.glob("*"):
+        iterations = _checkpoint_iterations(run) if run.is_dir() else []
+        if iterations:
+            checkpoint = run / "point_cloud" / f"iteration_{iterations[-1]}"
+            runs.append((checkpoint.stat().st_mtime, run, iterations[-1]))
+    if not runs:
+        raise FileNotFoundError(f"No trained ExMesh run in {root}. Run ExMesh first, "
+                                "or give model_dir.")
+    _mtime, run, iteration = max(runs)
+    return str(run), iteration
+
+
+def start_accurate_lod_v2(model_dir="", iteration=None, ratios=(0.5, 0.25, 0.1),
                           screen_sizes=(1.0, 0.35, 0.15, 0.05),
                           refine_mode="full", scale=100.0, ue_transform=None,
                           stage2=None, dataset=None):
@@ -632,13 +659,23 @@ def start_accurate_lod_v2(model_dir="", iteration=100, ratios=(0.5, 0.25, 0.1),
     stage2: "auto" | "on" | "off" | None (settings.json "stage2", default auto):
     run ExMesh Stage-II on every simplified LOD for Albedo/Roughness/Environment.
     dataset: the ExMesh dataset (default: source_path of the run's cfg_args).
-    model_dir "" / None: the newest run in the bridge output folder that has
-    export/mesh_iter_<iteration>.obj (so the widget needs no fixed path).
+    model_dir "" / None: the newest trained run in the bridge output folder, or
+    with an iteration given, the newest run with export/mesh_iter_<iteration>.obj
+    (so the widget needs no fixed path).
+    iteration None: the last checkpoint of the run.
     """
     if not str(model_dir or "").strip():
-        model_dir = latest_exmesh_run(iteration)
-        unreal.log(f"LOD v2: using latest ExMesh run {model_dir}")
+        if iteration is None:
+            model_dir, iteration = latest_trained_exmesh_run()
+        else:
+            model_dir = latest_exmesh_run(iteration)
+        unreal.log(f"LOD v2: using latest ExMesh run {model_dir} (iteration {iteration})")
     model = _absolute(model_dir, "model_dir")
+    if iteration is None:
+        iterations = _checkpoint_iterations(model)
+        if not iterations:
+            raise FileNotFoundError(f"No ExMesh checkpoint in {model / 'point_cloud'}")
+        iteration = iterations[-1]
     export = model / "export"
     original = export / f"mesh_iter_{int(iteration)}.obj"
     texture = export / f"mesh_iter_{int(iteration)}.png"
